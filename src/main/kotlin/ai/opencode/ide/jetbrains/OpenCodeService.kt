@@ -1,5 +1,6 @@
 package ai.opencode.ide.jetbrains
 
+import ai.opencode.ide.jetbrains.api.ApiProtocol
 import ai.opencode.ide.jetbrains.api.OpenCodeApiClient
 import ai.opencode.ide.jetbrains.api.SseEventListener
 import ai.opencode.ide.jetbrains.api.models.*
@@ -53,6 +54,9 @@ class OpenCodeService(private val project: Project) : Disposable {
 
     private enum class ConnectionMode { NONE, TERMINAL, WEB, REMOTE }
 
+    /** How the embedded terminal should launch or attach to OpenCode. */
+    private enum class TerminalLaunch { LEGACY, V2_START_TUI, V2_ATTACH_TUI, V2_SERVE_ONLY }
+
     companion object {
         private const val OPEN_CODE_TAB_PREFIX = "OpenCode"
         private const val RETRY_INTERVAL_MS = 5000L
@@ -83,6 +87,13 @@ class OpenCodeService(private val project: Project) : Disposable {
     private var terminalVirtualFile: OpenCodeTerminalVirtualFile? = null
     private var terminalEditor: OpenCodeTerminalFileEditor? = null
     private var webVirtualFile: OpenCodeWebVirtualFile? = null
+    @Volatile private var lastServerProtocol: ApiProtocol? = null
+    @Volatile private var cachedCliProtocol: ApiProtocol? = null
+    private val warnedUnsupportedPaste = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    // V2 execution/message events may omit their location; cache session ownership by ID
+    // so a shared remote server's events for another project cannot drive this project.
+    private val v2SessionOwnership = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val v2ChildSessions = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
     private val connectionListeners = CopyOnWriteArrayList<(Boolean) -> Unit>()
     private var connectionManagerTask: ScheduledFuture<*>? = null
@@ -169,12 +180,42 @@ class OpenCodeService(private val project: Project) : Disposable {
     fun focusOrCreateTerminalAndPaste(text: String) {
         if (text.isBlank() || project.isDisposed) return
         if (apiClient == null && terminalEditor == null) { ApplicationManager.getApplication().invokeLater { Messages.showInfoMessage(project, "OpenCode not running.", "OpenCode") }; return }
+        val protocol = apiClient?.cachedProtocolOrNull() ?: lastServerProtocol
+        if (protocol == ApiProtocol.V2 && lastMode != ConnectionMode.TERMINAL) {
+            // V2 has no public prompt-append API and Web/remote modes have no IDE-owned TUI
+            // terminal, so fail honestly instead of silently dropping or auto-submitting text.
+            if (warnedUnsupportedPaste.add(lastMode.name)) {
+                sendNotification(
+                    "OpenCode",
+                    "Sending file references is not supported for OpenCode V2 ${lastMode.name.lowercase()} connections yet. Use the OpenCode terminal tab.",
+                    NotificationType.WARNING,
+                    replacePrevious = true
+                )
+            }
+            logger.warn("[Paste] Not supported for OpenCode V2 mode=$lastMode")
+            return
+        }
         schedulePasteAttempt(text, 20, 100L)
         ApplicationManager.getApplication().invokeLater { focusTerminalUI() }
     }
 
     fun pasteToTerminal(text: String): Boolean {
         if (text.isBlank()) return false
+        val protocol = apiClient?.cachedProtocolOrNull() ?: lastServerProtocol
+        if (protocol == ApiProtocol.V2) {
+            if (lastMode != ConnectionMode.TERMINAL) return false
+            if (!isConnected.get()) return false
+            val connector = terminalEditor?.terminalWidget?.processTtyConnector ?: return false
+            return try {
+                // Write to the embedded TUI's tty as keystrokes: inserts into the prompt
+                // without pressing Enter, matching V1's "append prompt" semantics.
+                connector.write(text)
+                true
+            } catch (e: Exception) {
+                logger.warn("[Paste] Terminal insertion failed: ${e.message}")
+                false
+            }
+        }
         apiClient?.let { client -> 
             AppExecutorUtil.getAppExecutorService().submit { 
                 try { 
@@ -204,6 +245,25 @@ class OpenCodeService(private val project: Project) : Disposable {
     // ==================== Event Handling & Barrier ====================
 
     private fun handleEvent(event: OpenCodeEvent) {
+        if (lastServerProtocol == ApiProtocol.V2) {
+            val sessionId = eventSessionId(event)
+            if (sessionId != null) {
+                if (!belongsToThisProject(sessionId)) {
+                    logger.debug("[OpenCode] Ignoring V2 event ${event.type} for another project session $sessionId")
+                    return
+                }
+                if (v2ChildSessions[sessionId] == true) {
+                    // Sub-agent child sessions share this project but must not drive the
+                    // project-level turn snapshot lifecycle. Keep their activity timestamp
+                    // so the parent's completion quiet-window still includes child work.
+                    lastActivityAt[sessionId] = System.currentTimeMillis()
+                    logger.debug("[OpenCode] Keeping child-session activity only: ${event.type} ($sessionId)")
+                    return
+                }
+            }
+        }
+        // V2 streams many fine-grained events (text deltas, tool progress, etc.) that are not
+        // needed by the IDE integration; do not flood the log with unknown/verbose events.
         if (event !is MessagePartUpdatedEvent && event !is UnknownEvent) logger.info("[OpenCode] SSE: ${event.type}")
         when (event) {
             is SessionStatusEvent -> {
@@ -257,6 +317,43 @@ class OpenCodeService(private val project: Project) : Disposable {
             else -> {}
         }
     }
+
+    private fun eventSessionId(event: OpenCodeEvent): String? = when (event) {
+        is SessionStatusEvent -> event.properties.sessionID
+        is SessionIdleEvent -> event.properties.sessionID
+        is SessionUpdatedEvent -> event.properties.info.id
+        is MessageUpdatedEvent -> event.properties.info.sessionID
+        is MessagePartUpdatedEvent -> extractPartMessageInfo(event.properties.part)?.sessionId
+        is CommandExecutedEvent -> event.properties.sessionID
+        is SessionDiffEvent -> event.properties.sessionID
+        else -> null
+    }
+
+    private fun belongsToThisProject(sessionId: String): Boolean {
+        v2SessionOwnership[sessionId]?.let { return it }
+        val client = apiClient ?: return true
+        val directory = project.basePath ?: return true
+        val session = try {
+            client.getSession(sessionId, directory)
+        } catch (e: Exception) {
+            logger.warn("[OpenCode] Could not verify V2 session $sessionId ownership: ${e.message}")
+            return false
+        }
+        // If the session cannot be resolved yet, do not guess; execution events for newly created
+        // sessions may arrive in the same tick before the row is readable. Treat unknown as
+        // not-owned only after a definitive answer; here a null response is cached as false.
+        val owned = session != null && normalizeProjectPath(session.directory) == normalizeProjectPath(directory)
+        if (v2SessionOwnership.size > 500) {
+            v2SessionOwnership.clear()
+            v2ChildSessions.clear()
+        }
+        v2SessionOwnership[sessionId] = owned
+        v2ChildSessions[sessionId] = session?.parentID != null
+        if (!owned) logger.info("[OpenCode] Ignoring V2 session $sessionId from another project (${session?.directory})")
+        return owned
+    }
+
+    private fun normalizeProjectPath(path: String): String = path.trimEnd('/').ifEmpty { "/" }
 
     private fun storePendingPayload(sessionId: String, diffs: List<FileDiff>) {
         val chars = diffs.sumOf { it.before.length.toLong() + it.after.length.toLong() }
@@ -445,7 +542,9 @@ class OpenCodeService(private val project: Project) : Disposable {
 
     private fun initializeApiClient(host: String, port: Int) {
         val apiHost = if (host == "0.0.0.0") "127.0.0.1" else host
-        apiClient = OpenCodeApiClient(apiHost, port, username, password)
+        val client = OpenCodeApiClient(apiHost, port, username, password)
+        lastServerProtocol?.let { client.seedProtocol(it) }
+        apiClient = client
     }
 
     private fun startConnectionManager() {
@@ -460,6 +559,7 @@ class OpenCodeService(private val project: Project) : Disposable {
                 if (it.checkHealth(project.basePath!!)) {
                     remoteReconnectFailures = 0
                     wasEverConnected = true
+                    it.cachedProtocolOrNull()?.let { protocol -> lastServerProtocol = protocol }
                     connectToSse()
                 } else {
                     handleConnectionFailure()
@@ -482,7 +582,11 @@ class OpenCodeService(private val project: Project) : Disposable {
     }
 
     private fun connectToSse() {
-        sseListener?.disconnect(); apiClient?.let { sseListener = it.createEventListener(project.basePath!!, { handleEvent(it) }, { updateConnectionState(false) }, { updateConnectionState(true) }, { updateConnectionState(false) }).apply { connect() } }
+        sseListener?.disconnect()
+        apiClient?.let { client ->
+            sseListener = client.createEventListener(project.basePath!!, { handleEvent(it) }, { updateConnectionState(false) }, { updateConnectionState(true) }, { updateConnectionState(false) }).apply { connect() }
+            client.cachedProtocolOrNull()?.let { protocol -> lastServerProtocol = protocol }
+        }
     }
 
     private fun updateConnectionState(connected: Boolean) { if (isConnected.getAndSet(connected) != connected) connectionListeners.forEach { it(connected) } }
@@ -707,12 +811,20 @@ class OpenCodeService(private val project: Project) : Disposable {
             terminalVirtualFile?.let { OpenCodeTerminalFileEditorProvider.unregisterWidget(it) }
         }
         terminalVirtualFile = null; terminalEditor = null; webVirtualFile = null; port = null; hostname = "127.0.0.1"; apiClient = null
+        lastServerProtocol = null
+        warnedUnsupportedPaste.clear()
+        v2SessionOwnership.clear()
+        v2ChildSessions.clear()
     }
 
     private fun terminateProcess() {
         try {
             val process = terminalEditor?.terminalWidget?.processTtyConnector?.process
             if (process?.isAlive == true) {
+                // A V2 local launch wraps serve + TUI in the terminal shell; stop descendants
+                // (server and TUI) before the terminal shell so explicit disconnect does not
+                // leave an orphaned serve process behind.
+                try { process.descendants().forEach { it.destroy() } } catch (_: Exception) {}
                 process.destroy()
                 if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroyForcibly()
             }
@@ -747,13 +859,20 @@ class OpenCodeService(private val project: Project) : Disposable {
             val a = if (!pwd.isNullOrBlank()) ProcessAuthDetector.ServerAuth("opencode", pwd) else if (local) ProcessAuthDetector.detectAuthForPort(p) else ProcessAuthDetector.ServerAuth("opencode", null)
             val running = if (local) PortFinder.isOpenCodeRunningOnPort(p, safeH, a.username, a.password) else true
             val occupied = if (local && !running) !PortFinder.isPortAvailable(p) else false
+            // Protocol and CLI version detection can perform network/process I/O, so do it on
+            // this background thread before scheduling UI work on the EDT.
+            val cliProtocol = if (local) detectOpenCodeBinary()?.let { detectCliProtocol(it) } else null
+            val apiHost = if (safeH == "0.0.0.0") "127.0.0.1" else safeH
+            val serverProtocol = if (running) {
+                OpenCodeApiClient(apiHost, p, a.username, a.password).detectProtocolBlocking()
+            } else null
 
             ApplicationManager.getApplication().invokeLater {
                 if (running) {
                     lastMode = if (!local) ConnectionMode.REMOTE else if (web) ConnectionMode.WEB else ConnectionMode.TERMINAL
                     // For remote (!local), strict headless unless web mode.
                     // For local, if running, we also just connect (headless or web), we do NOT spawn a new terminal.
-                    connectToExistingServer(safeH, p, a, web, web, customBasePath)
+                    connectToExistingServer(safeH, p, a, web, web, customBasePath, serverProtocol)
                 } else if (occupied) {
                     val choice = Messages.showYesNoDialog(
                         project,
@@ -765,7 +884,7 @@ class OpenCodeService(private val project: Project) : Disposable {
                     )
                     if (choice == Messages.YES) {
                         lastMode = if (!local) ConnectionMode.REMOTE else if (web) ConnectionMode.WEB else ConnectionMode.TERMINAL
-                        connectToExistingServer(safeH, p, a, web, web, customBasePath)
+                        connectToExistingServer(safeH, p, a, web, web, customBasePath, serverProtocol)
                     } else {
                         showConnectionDialog()
                     }
@@ -777,48 +896,96 @@ class OpenCodeService(private val project: Project) : Disposable {
                          showConnectionDialog()
                     } else {
                         lastMode = if (web) ConnectionMode.WEB else ConnectionMode.TERMINAL
-                        if (web) createWebTerminal(safeH, p, a.password, customBasePath) else createLocalTerminal(safeH, p, a.password, customBasePath)
+                        val protocol = cliProtocol ?: ApiProtocol.V1
+                        lastServerProtocol = protocol
+                        if (web) createWebTerminal(safeH, p, a.password, customBasePath, protocol)
+                        else createLocalTerminal(safeH, p, a.password, customBasePath, protocol)
                     }
                 }
             }
         }
     }
 
-    private fun connectToExistingServer(h: String, p: Int, a: ProcessAuthDetector.ServerAuth, ui: Boolean, web: Boolean, customBasePath: String? = null) {
+    private fun connectToExistingServer(
+        h: String,
+        p: Int,
+        a: ProcessAuthDetector.ServerAuth,
+        ui: Boolean,
+        web: Boolean,
+        customBasePath: String? = null,
+        serverProtocol: ApiProtocol? = null
+    ) {
         hostname = h; port = p; username = a.username; password = a.password
-        if (ui) { if (web) createWebUI(h, p) else createTerminalUIInternal(h, p, a.password, false, null, customBasePath) }
-        else { ApplicationManager.getApplication().invokeLater { Messages.showInfoMessage(project, "Connected to $h:$p", "OpenCode") } }
+        if (serverProtocol != null) lastServerProtocol = serverProtocol
+        val protocol = serverProtocol ?: cachedCliProtocol ?: ApiProtocol.V1
+        if (ui) {
+            if (web) createWebUI(h, p, protocol)
+            else createTerminalUIInternal(
+                h, p, a.password, false, null, customBasePath, protocol,
+                if (protocol == ApiProtocol.V2) TerminalLaunch.V2_ATTACH_TUI else TerminalLaunch.LEGACY
+            )
+        } else {
+            ApplicationManager.getApplication().invokeLater { Messages.showInfoMessage(project, "Connected to $h:$p", "OpenCode") }
+        }
         initializeApiClient(h, p); startConnectionManager()
     }
 
-    private fun createWebUI(h: String, p: Int) {
-        webVirtualFile = WebModeSupport.openWebTab(project, h, p, password) { if (webVirtualFile == null) terminateProcess() }
+    private fun createWebUI(h: String, p: Int, protocol: ApiProtocol? = null, webPassword: String? = password) {
+        val resolvedProtocol = protocol ?: apiClient?.cachedProtocolOrNull() ?: lastServerProtocol ?: cachedCliProtocol ?: ApiProtocol.V1
+        webVirtualFile = WebModeSupport.openWebTab(project, h, p, webPassword, { if (webVirtualFile == null) terminateProcess() }, resolvedProtocol)
     }
 
-    private fun createWebTerminal(h: String, p: Int, pwd: String?, customBasePath: String? = null) {
+    private fun generateLocalPassword(): String =
+        java.util.UUID.randomUUID().toString().replace("-", "") + java.util.UUID.randomUUID().toString().replace("-", "")
+
+    private fun createWebTerminal(
+        h: String,
+        p: Int,
+        pwd: String?,
+        customBasePath: String? = null,
+        protocol: ApiProtocol? = null
+    ) {
         AppExecutorUtil.getAppExecutorService().submit {
             val bin = detectOpenCodeBinary()
             if (bin == null) {
                 showCliNotFoundError()
                 return@submit
             }
+            val resolvedProtocol = protocol ?: detectCliProtocol(bin)
+            // V2 standalone serve always requires a password (it generates an unknown one
+            // when OPENCODE_PASSWORD is unset), so create a local secret when the user left
+            // the optional dialog field empty. V1 keeps its no-auth behavior.
+            val effectivePwd = if (resolvedProtocol == ApiProtocol.V2 && pwd.isNullOrBlank()) generateLocalPassword() else pwd
+            lastServerProtocol = resolvedProtocol
+            username = "opencode"
+            password = effectivePwd
             ApplicationManager.getApplication().invokeLater {
                 hostname = h; port = p; lastMode = ConnectionMode.WEB
-                createTerminalUIInternal(h, p, pwd, true, bin, customBasePath)
+                createTerminalUIInternal(
+                    h, p, effectivePwd, true, bin, customBasePath, resolvedProtocol,
+                    if (resolvedProtocol == ApiProtocol.V2) TerminalLaunch.V2_SERVE_ONLY else TerminalLaunch.LEGACY
+                )
             }
             // Increase timeout to 30s for all platforms
-            if (!PortFinder.waitForPort(p, h, timeoutMs = 30000, requireHealth = true)) {
+            val probeHost = if (h.isBlank() || h.trim() == "0.0.0.0") "127.0.0.1" else h.trim()
+            if (!PortFinder.waitForPort(p, probeHost, timeoutMs = 30000, requireHealth = true)) {
                 logger.warn("[OpenCode] Initial waitForPort (Web) timed out for $h:$p, starting ConnectionManager anyway")
             }
-            
+
             // Even if it timed out, we might still want the UI and the API client to try reconnecting
-            ApplicationManager.getApplication().invokeLater { createWebUI(h, p) }
+            ApplicationManager.getApplication().invokeLater { createWebUI(h, p, resolvedProtocol, effectivePwd) }
             initializeApiClient(h, p)
             startConnectionManager()
         }
     }
 
-    private fun createLocalTerminal(h: String, p: Int, pwd: String?, customBasePath: String? = null) {
+    private fun createLocalTerminal(
+        h: String,
+        p: Int,
+        pwd: String?,
+        customBasePath: String? = null,
+        protocol: ApiProtocol? = null
+    ) {
         val safeH = h.trim().ifBlank { "127.0.0.1" }
         if (safeH !in listOf("0.0.0.0", "127.0.0.1", "localhost")) {
             // Guard: Never attempt to spawn local terminal for remote host
@@ -831,42 +998,126 @@ class OpenCodeService(private val project: Project) : Disposable {
                 showCliNotFoundError()
                 return@submit
             }
+            val resolvedProtocol = protocol ?: detectCliProtocol(bin)
+            val effectivePwd = if (resolvedProtocol == ApiProtocol.V2 && pwd.isNullOrBlank()) generateLocalPassword() else pwd
+            lastServerProtocol = resolvedProtocol
+            username = "opencode"
+            password = effectivePwd
             ApplicationManager.getApplication().invokeLater {
                 hostname = h; port = p; lastMode = ConnectionMode.TERMINAL
-                createTerminalUIInternal(h, p, pwd, true, bin, customBasePath)
+                createTerminalUIInternal(
+                    h, p, effectivePwd, true, bin, customBasePath, resolvedProtocol,
+                    if (resolvedProtocol == ApiProtocol.V2) TerminalLaunch.V2_START_TUI else TerminalLaunch.LEGACY
+                )
             }
             // Increase timeout to 30s for all platforms (Windows startup can be slow)
-            if (!PortFinder.waitForPort(p, h, timeoutMs = 30000)) {
+            val probeHost = if (h.isBlank() || h.trim() == "0.0.0.0") "127.0.0.1" else h.trim()
+            if (!PortFinder.waitForPort(p, probeHost, timeoutMs = 30000)) {
                 logger.warn("[OpenCode] Initial waitForPort timed out for $h:$p, starting ConnectionManager anyway")
             }
-            
+
             initializeApiClient(h, p)
             startConnectionManager()
         }
     }
 
-    private fun createTerminalUIInternal(h: String, p: Int, pwd: String?, cont: Boolean = true, command: String? = null, customBasePath: String? = null) {
+    private fun createTerminalUIInternal(
+        h: String,
+        p: Int,
+        pwd: String?,
+        cont: Boolean = true,
+        command: String? = null,
+        customBasePath: String? = null,
+        protocol: ApiProtocol = ApiProtocol.V1,
+        launch: TerminalLaunch = TerminalLaunch.LEGACY
+    ) {
         val t = "$OPEN_CODE_TAB_PREFIX($p)"
         val wd = customBasePath ?: project.basePath
         val w = TerminalView.getInstance(project).createLocalShellWidget(wd, t)
         OpenCodeTerminalLinkFilter.install(project, w)
         val f = OpenCodeTerminalVirtualFile(t)
         terminalVirtualFile = f; OpenCodeTerminalFileEditorProvider.registerWidget(f, w, project)
+        val effectiveLaunch = if (protocol == ApiProtocol.V1) TerminalLaunch.LEGACY else launch
         ApplicationManager.getApplication().invokeLater {
             terminalEditor = FileEditorManager.getInstance(project).openFile(f, true).firstOrNull { it is OpenCodeTerminalFileEditor } as? OpenCodeTerminalFileEditor
             terminalEditor?.let { 
                 val cmd = command ?: getOpenCodeBinary()
-                w.executeCommand(buildOpenCodeCommand(cmd, h, p, pwd, cont)); pinTerminalTab(f)
+                w.executeCommand(buildOpenCodeCommand(cmd, h, p, pwd, cont, effectiveLaunch)); pinTerminalTab(f)
             }
         }
     }
 
-    private fun buildOpenCodeCommand(command: String, h: String, p: Int, pwd: String?, cont: Boolean): String {
-        // Quote command if it contains spaces (e.g. absolute path on Windows)
-        val cmdSafe = if (command.contains(" ")) "\"$command\"" else command
-        val base = "$cmdSafe --hostname $h --port $p${if (cont) " --continue" else ""}"
-        if (pwd.isNullOrBlank()) return base
-        return if (isWindows()) "cmd /c \"set \"OPENCODE_SERVER_PASSWORD=${pwd.replace("\"", "\\\"")}\" && $base\"" else "OPENCODE_SERVER_PASSWORD='${pwd.replace("'", "'\\''")}' $base"
+    private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+    internal fun buildV2LocalStartScript(command: String, h: String, p: Int, pwd: String?, cont: Boolean): String {
+        val host = h.trim().ifBlank { "127.0.0.1" }
+        val clientHost = if (host == "0.0.0.0") "127.0.0.1" else host
+        val url = "http://$clientHost:$p"
+        val envPrefix = if (pwd.isNullOrBlank()) "" else "OPENCODE_PASSWORD=${shellQuote(pwd)} "
+        val bin = shellQuote(command)
+        val logFile = java.io.File(System.getProperty("java.io.tmpdir"), "opencode-ide-server-$p.log").absolutePath
+        val d = "$"
+        return envPrefix + bin + " serve --hostname " + shellQuote(host) + " --port $p >" + shellQuote(logFile) + " 2>&1 & " +
+            "__oc_pid=" + d + "!; " +
+            "__oc_i=0; while [ " + d + "__oc_i -lt 150 ] && kill -0 " + d + "__oc_pid 2>/dev/null; do " +
+            "curl -s -o /dev/null " + shellQuote("$url/api/info") + " && break; " +
+            "__oc_i=" + d + "((__oc_i + 1)); sleep 0.2; done; " +
+            envPrefix + bin + " --server " + shellQuote(url) + (if (cont) " --continue" else "") + "; " +
+            "kill " + d + "__oc_pid 2>/dev/null; unset __oc_pid __oc_i"
+    }
+
+    private fun buildV2LocalStartScriptWindows(command: String, h: String, p: Int, pwd: String?, cont: Boolean): String {
+        val host = h.trim().ifBlank { "127.0.0.1" }
+        val clientHost = if (host == "0.0.0.0") "127.0.0.1" else host
+        val url = "http://$clientHost:$p"
+        fun psQuote(value: String): String = "'" + value.replace("'", "''") + "'"
+        val script = buildString {
+            if (!pwd.isNullOrBlank()) append("\$env:OPENCODE_PASSWORD=").append(psQuote(pwd)).append("; ")
+            append("\$oc = Start-Process -FilePath ").append(psQuote(command))
+                .append(" -ArgumentList 'serve','--hostname',").append(psQuote(host))
+                .append(",'--port','").append(p).append("' -PassThru -WindowStyle Hidden; ")
+            append("try { \$i=0; while (\$i -lt 150 -and -not \$oc.HasExited) { ")
+                .append("try { \$c = New-Object Net.Sockets.TcpClient; \$c.Connect('").append(clientHost).append("',")
+                .append(p).append("); \$c.Close(); break } catch {}; ")
+                .append("Start-Sleep -Milliseconds 200; \$i++ }; ")
+            append("& ").append(psQuote(command)).append(" --server ").append(psQuote(url))
+                .append(if (cont) " --continue" else "")
+                .append(" } finally { if (\$oc -and -not \$oc.HasExited) { Stop-Process -Id \$oc.Id -Force } }")
+        }
+        return "powershell -NoLogo -NoProfile -Command \"" + script.replace("\"", "\\\"") + "\""
+    }
+
+    private fun buildOpenCodeCommand(
+        command: String,
+        h: String,
+        p: Int,
+        pwd: String?,
+        cont: Boolean,
+        launch: TerminalLaunch = TerminalLaunch.LEGACY
+    ): String {
+        // V1 / legacy behavior is intentionally unchanged.
+        if (launch == TerminalLaunch.LEGACY) {
+            // Quote command if it contains spaces (e.g. absolute path on Windows)
+            val cmdSafe = if (command.contains(" ")) "\"$command\"" else command
+            val base = "$cmdSafe --hostname $h --port $p${if (cont) " --continue" else ""}"
+            if (pwd.isNullOrBlank()) return base
+            return if (isWindows()) "cmd /c \"set \"OPENCODE_SERVER_PASSWORD=${pwd.replace("\"", "\\\"")}\" && $base\"" else "OPENCODE_SERVER_PASSWORD='${pwd.replace("'", "'\\''")}' $base"
+        }
+        val host = h.trim().ifBlank { "127.0.0.1" }
+        val clientHost = if (host == "0.0.0.0") "127.0.0.1" else host
+        val url = "http://$clientHost:$p"
+        val envPrefix = if (pwd.isNullOrBlank()) "" else "OPENCODE_PASSWORD=${shellQuote(pwd)} "
+        val bin = shellQuote(command)
+        return when (launch) {
+            TerminalLaunch.V2_START_TUI ->
+                if (isWindows()) buildV2LocalStartScriptWindows(command, h, p, pwd, cont)
+                else buildV2LocalStartScript(command, h, p, pwd, cont)
+            TerminalLaunch.V2_ATTACH_TUI ->
+                envPrefix + bin + " --server " + shellQuote(url) + (if (cont) " --continue" else "")
+            TerminalLaunch.V2_SERVE_ONLY ->
+                envPrefix + bin + " serve --hostname " + shellQuote(host) + " --port $p"
+            TerminalLaunch.LEGACY -> error("handled above")
+        }
     }
 
     @Volatile private var _cachedBinary: String? = null
@@ -949,6 +1200,22 @@ class OpenCodeService(private val project: Project) : Disposable {
         return null
     }
 
+    /** Detect whether the installed CLI is V1 or V2 (background thread only; cached). */
+    private fun detectCliProtocol(bin: String): ApiProtocol {
+        cachedCliProtocol?.let { return it }
+        val output = try {
+            CapturingProcessHandler(GeneralCommandLine(bin, "--version")).runProcess(5000).stdout.trim()
+        } catch (e: Exception) {
+            logger.debug("[OpenCode] CLI version detection failed: ${e.message}")
+            ""
+        }
+        val major = Regex("""v?(\d+)\.""").find(output)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val protocol = if (major != null && major >= 2) ApiProtocol.V2 else ApiProtocol.V1
+        logger.info("[OpenCode] CLI version output='$output' -> ${protocol.displayName}")
+        cachedCliProtocol = protocol
+        return protocol
+    }
+
     /** Check CLI availability (safe for background thread) */
     private fun checkOpenCodeCliAvailable(): Boolean {
         val cmds = if (isWindows()) {
@@ -974,11 +1241,13 @@ class OpenCodeService(private val project: Project) : Disposable {
 
     private fun isWindows() = System.getProperty("os.name", "").lowercase().contains("windows")
     private fun pinTerminalTab(f: VirtualFile) { try { FileEditorManagerEx.getInstanceEx(project).currentWindow?.setFilePinned(f, true) } catch (_: Exception) {} }
-    private fun restartServer(m: ConnectionMode) { 
-        val h = hostname; val p = port ?: return; val pwd = password; disconnectAndReset(); hostname = h; port = p; password = pwd; lastMode = m; 
-        if (m == ConnectionMode.WEB) createWebTerminal(h, p, pwd) 
-        else if (m == ConnectionMode.REMOTE) connectToExistingServer(h, p, ProcessAuthDetector.ServerAuth("opencode", pwd), false, false)
-        else createLocalTerminal(h, p, pwd) 
+    private fun restartServer(m: ConnectionMode) {
+        val h = hostname; val p = port ?: return; val pwd = password
+        val proto = lastServerProtocol ?: apiClient?.cachedProtocolOrNull() ?: cachedCliProtocol ?: ApiProtocol.V1
+        disconnectAndReset(); hostname = h; port = p; password = pwd; lastMode = m; lastServerProtocol = proto
+        if (m == ConnectionMode.WEB) createWebTerminal(h, p, pwd, null, proto)
+        else if (m == ConnectionMode.REMOTE) connectToExistingServer(h, p, ProcessAuthDetector.ServerAuth("opencode", pwd), false, false, null, proto)
+        else createLocalTerminal(h, p, pwd, null, proto)
     }
     private fun focusTerminalUI() { terminalVirtualFile?.let { FileEditorManager.getInstance(project).openFile(it, true) } ?: webVirtualFile?.let { FileEditorManager.getInstance(project).openFile(it, true) } }
     private fun restoreUiForMode() { 
@@ -994,9 +1263,13 @@ class OpenCodeService(private val project: Project) : Disposable {
         if (f != null && OpenCodeTerminalFileEditorProvider.hasWidget(f)) {
             focusTerminalUI()
         } else {
-            // Terminal UI doesn't exist, need to create new terminal and start opencode
+            // Terminal UI doesn't exist: attach a new TUI to the still-running server.
             try {
-                createTerminalUIInternal(hostname, port ?: return, password, false)
+                val proto = apiClient?.cachedProtocolOrNull() ?: lastServerProtocol ?: cachedCliProtocol ?: ApiProtocol.V1
+                createTerminalUIInternal(
+                    hostname, port ?: return, password, false, null, null, proto,
+                    if (proto == ApiProtocol.V2) TerminalLaunch.V2_ATTACH_TUI else TerminalLaunch.LEGACY
+                )
             } catch (e: Exception) {
                 logger.warn("[OpenCode] Failed to create terminal UI", e)
                 ApplicationManager.getApplication().invokeLater {
@@ -1005,7 +1278,10 @@ class OpenCodeService(private val project: Project) : Disposable {
             }
         }
     }
-    private fun ensureWebUi() { if (webVirtualFile != null) focusTerminalUI() else createWebUI(hostname, port ?: return) }
+    private fun ensureWebUi() {
+        if (webVirtualFile != null) focusTerminalUI()
+        else createWebUI(hostname, port ?: return, lastServerProtocol ?: apiClient?.cachedProtocolOrNull())
+    }
     private fun restoreRemoteConnection() {
         // For remote connections, verify connection is alive and show status
         val p = port ?: return

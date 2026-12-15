@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "ai.opencode"
-version = "1.1.17"
+version = "1.1.18"
 
 repositories {
     mavenCentral()
@@ -41,6 +41,12 @@ intellijPlatform {
         }
 
         changeNotes = """
+            <h2>1.1.18</h2>
+            <ul>
+                <li>New: OpenCode V2 support alongside V1. The plugin detects V1/V2 from the server's actual responses and adapts sessions, status, SSE events, message tails, turn diffs (V2 full-file unified patches), authentication (OPENCODE_PASSWORD), local terminal launch (serve + TUI attach), web auth token, and remote connections.</li>
+                <li>New: V2 local terminal file-reference insertion writes to the embedded TUI tty, matching V1's append-without-submit behavior. V2 Web and remote connections report that prompt insertion is unsupported instead of pretending success.</li>
+                <li>New: V2 execution.*, step.*, session.status/idle and message-tail checks drive turn snapshots, diff review and completion notifications. V2 events for other project locations are filtered out.</li>
+            </ul>
             <h2>1.1.17</h2>
             <ul>
                 <li>Fix: the "quiet" window now covers the whole session tree and is 20 seconds. The field log shows an announcement while a child session had just finished and the parent was about to resume: the child's last event was 0.2s before the announcement and the next parent message arrived 0.6s later.</li>

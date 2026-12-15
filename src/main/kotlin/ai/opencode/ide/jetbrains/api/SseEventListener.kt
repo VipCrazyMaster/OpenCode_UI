@@ -2,6 +2,7 @@ package ai.opencode.ide.jetbrains.api
 
 import ai.opencode.ide.jetbrains.api.models.OpenCodeEvent
 import ai.opencode.ide.jetbrains.api.models.OpenCodeEventDeserializer
+import com.google.gson.JsonParser
 import com.google.gson.GsonBuilder
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.util.concurrency.AppExecutorUtil
@@ -23,7 +24,8 @@ class SseEventListener(
     private val onConnected: () -> Unit = {},
     private val onDisconnected: () -> Unit = {},
     private val username: String? = null,
-    private val password: String? = null
+    private val password: String? = null,
+    private val protocol: ApiProtocol = ApiProtocol.V1
 ) {
     private val logger = Logger.getInstance(SseEventListener::class.java)
 
@@ -79,7 +81,12 @@ class SseEventListener(
         val connectGeneration = ++generation
         reconnectAttemptCount++
         val encodedPath = java.net.URLEncoder.encode(projectPath, "UTF-8")
-        val url = "$baseUrl/event?directory=$encodedPath"
+        val url = when (protocol) {
+            ApiProtocol.V1 -> "$baseUrl/event?directory=$encodedPath"
+            // V2 event subscription is server-wide; events carry their location and are
+            // filtered to this project below.
+            ApiProtocol.V2 -> "$baseUrl/api/event"
+        }
 
         logger.info("[SSE] Connecting to $url (attempt #$reconnectAttemptCount)...")
         val request = Request.Builder()
@@ -168,6 +175,7 @@ class SseEventListener(
 
     private fun parseAndDispatchEvent(json: String) {
         try {
+            if (protocol == ApiProtocol.V2 && !belongsToProject(json)) return
             val event = gson.fromJson(json, OpenCodeEvent::class.java)
             if (event != null) {
                 logger.debug("[SSE] Event ${event.type} (${json.length} chars)")
@@ -177,6 +185,24 @@ class SseEventListener(
             logger.debug("[SSE] Parse error for ${json.length}-char payload: ${e.message}")
         }
     }
+
+    /**
+     * A V2 server can host several project locations at once. Its event stream is global,
+     * so skip events that explicitly name a different directory. Events without a location
+     * are passed through (some session events do not carry one).
+     */
+    private fun belongsToProject(json: String): Boolean {
+        return try {
+            val obj = JsonParser.parseString(json).takeIf { it.isJsonObject }?.asJsonObject ?: return true
+            val location = obj.get("location")?.takeIf { it.isJsonObject }?.asJsonObject ?: return true
+            val directory = location.get("directory")?.takeIf { it.isJsonPrimitive }?.asString ?: return true
+            normalize(directory) == normalize(projectPath)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun normalize(path: String): String = path.trimEnd('/').ifEmpty { "/" }
 
     private fun scheduleReconnect(connectGeneration: Int) {
         if (!shouldReconnect.get() || connectGeneration != generation) return
