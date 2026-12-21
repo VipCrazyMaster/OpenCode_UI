@@ -18,6 +18,8 @@ class FakeOpenCodeV2Server(val port: Int, val projectDir: String) {
     private val sseClients = CopyOnWriteArrayList<OutputStream>()
     val requestedUris = CopyOnWriteArrayList<String>()
     val activePort: Int get() = server.address.port
+    @Volatile var activeSessionIds: Set<String> = setOf("s2")
+    @Volatile var finalCompletedAt: Long = 29L
 
     val patch = "diff --git a/mock-change.txt b/mock-change.txt\n" +
         "index 170bfe9..bf269f4 100644\n" +
@@ -66,7 +68,12 @@ class FakeOpenCodeV2Server(val port: Int, val projectDir: String) {
                     respond(ex, 200, """{"data":[{"id":"s1","projectID":"p1","title":"Parent","time":{"created":1,"updated":20},"location":{"directory":"$dir"}},{"id":"s2","parentID":"s1","projectID":"p1","title":"Child","time":{"created":2,"updated":21},"location":{"directory":"$dir"}}],"cursor":{"previous":null,"next":"next-token"}}""")
                 }
             }
-            path == "/api/session/active" -> respond(ex, 200, """{"data":{"s2":{"type":"running"}}}""")
+            path == "/api/session/active" -> {
+                val body = activeSessionIds.joinToString(",", prefix = "{\"data\":{", postfix = "}}") { id ->
+                    "\"$id\":{\"type\":\"running\"}"
+                }
+                respond(ex, 200, body)
+            }
             path == "/api/session/s1" -> {
                 val dir = jsonEscape(projectDir)
                 respond(ex, 200, """{"data":{"id":"s1","projectID":"p1","title":"Parent","time":{"created":1,"updated":20},"location":{"directory":"$dir"}}}""")
@@ -88,7 +95,7 @@ class FakeOpenCodeV2Server(val port: Int, val projectDir: String) {
     private fun messagesJson(): String {
         return """{"data":[
             {"id":"idle-msg","type":"idle","time":{"created":30}},
-            {"id":"msg-final","type":"assistant","finish":"stop","time":{"created":25,"completed":29},"agent":"build","model":{"providerID":"mock","id":"mock"},"content":[{"type":"text","text":"done"}]},
+            {"id":"msg-final","type":"assistant","finish":"stop","time":{"created":25,"completed":$finalCompletedAt},"agent":"build","model":{"providerID":"mock","id":"mock"},"content":[{"type":"text","text":"done"}]},
             {"id":"msg-tools","type":"assistant","finish":"tool-calls","time":{"created":15,"completed":24},"agent":"build","model":{"providerID":"mock","id":"mock"},"content":[{"type":"tool","id":"call1","name":"write","state":{"status":"completed","input":{}},"time":{"created":16}}]},
             {"id":"msg-user","type":"user","time":{"created":10},"text":"do it"}
         ],"cursor":{"previous":null,"next":null}}"""

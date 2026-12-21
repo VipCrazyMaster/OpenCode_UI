@@ -48,6 +48,7 @@ class OpenCodeV2ClientTest {
             assertTrue(tail?.completed == true)
             assertEquals(0, tail?.runningTools)
             assertEquals("stop", tail?.finishReason)
+            assertEquals(29L, tail?.completedAt)
 
             val diffs = client.getSessionDiff("s1", projectDir, "assistant-msg-id")
             assertEquals(1, diffs.size)

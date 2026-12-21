@@ -51,8 +51,10 @@ class RealV2TurnIntegrationTest : BasePlatformTestCase() {
         val version = com.intellij.execution.process.CapturingProcessHandler(
             com.intellij.execution.configurations.GeneralCommandLine(binary, "--version")
         ).runProcess(5000).stdout
-        val major = Regex("""v?(\d+)\.""").find(version)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        Assume.assumeTrue("Requires OpenCode V2 binary, found: $version", major != null && major >= 2)
+        Assume.assumeTrue(
+            "Requires OpenCode V2 binary, found: $version",
+            ApiProtocol.fromCliVersion(version) == ApiProtocol.V2
+        )
 
         // 1. Mock OpenAI-compatible provider (SSE streaming tool call, then final text).
         llm = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)

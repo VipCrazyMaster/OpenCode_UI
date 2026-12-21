@@ -89,8 +89,7 @@ class RealProcessIntegrationTest : BasePlatformTestCase() {
         } catch (_: Exception) {
             ""
         }
-        val major = Regex("""v?(\d+)\.""").find(out)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        return if (major != null && major >= 2) ApiProtocol.V2 else ApiProtocol.V1
+        return ApiProtocol.fromCliVersion(out)
     }
 
     override fun tearDown() {

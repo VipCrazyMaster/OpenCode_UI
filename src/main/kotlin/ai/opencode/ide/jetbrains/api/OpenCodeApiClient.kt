@@ -172,7 +172,8 @@ open class OpenCodeApiClient(
         val completed: Boolean,
         val runningTools: Int,
         val errorName: String? = null,
-        val finishReason: String? = null
+        val finishReason: String? = null,
+        val completedAt: Long? = null
     ) {
         val aborted: Boolean get() = errorName?.contains("Abort", ignoreCase = true) == true
     }
@@ -199,7 +200,10 @@ open class OpenCodeApiClient(
                 val info = message.getAsJsonObject("info") ?: continue
                 if (info.get("role")?.asString != "assistant") continue
                 val messageId = info.get("id")?.asString ?: continue
-                val completed = info.getAsJsonObject("time")?.get("completed")?.isJsonNull == false
+                val completedElement = info.getAsJsonObject("time")?.get("completed")
+                    ?.takeIf { it.isJsonPrimitive }
+                val completed = completedElement != null
+                val completedAt = completedElement?.let { runCatching { it.asLong }.getOrNull() }
                 val errorName = info.getAsJsonObject("error")?.get("name")?.asString
                 var runningTools = 0
                 var finishReason: String? = null
@@ -213,7 +217,7 @@ open class OpenCodeApiClient(
                         "step-finish" -> finishReason = partObject.get("reason")?.asString
                     }
                 }
-                return SessionTailState(messageId, completed, runningTools, errorName, finishReason)
+                return SessionTailState(messageId, completed, runningTools, errorName, finishReason, completedAt)
             }
             null
         } catch (e: Exception) {
@@ -236,7 +240,9 @@ open class OpenCodeApiClient(
                 ?: Long.MIN_VALUE
             if (newest != null && created < newestCreated) continue
             val time = message.getAsJsonObject("time")
-            val completed = time?.get("completed")?.takeIf { !it.isJsonNull } != null
+            val completedElement = time?.get("completed")?.takeIf { it.isJsonPrimitive }
+            val completed = completedElement != null
+            val completedAt = completedElement?.let { runCatching { it.asLong }.getOrNull() }
             val error = message.getAsJsonObject("error")
             val errorName = error?.get("type")?.asString ?: error?.get("name")?.asString
             val finishReason = message.get("finish")?.takeIf { it.isJsonPrimitive }?.asString
@@ -248,7 +254,7 @@ open class OpenCodeApiClient(
                 val status = state?.get("status")?.asString ?: partObject.get("status")?.asString
                 if (status == "streaming" || status == "running") runningTools++
             }
-            newest = SessionTailState(messageId, completed, runningTools, errorName, finishReason)
+            newest = SessionTailState(messageId, completed, runningTools, errorName, finishReason, completedAt)
             newestCreated = created
         }
         return newest

@@ -12,6 +12,7 @@ import ai.opencode.ide.jetbrains.terminal.OpenCodeTerminalFileEditorProvider
 import ai.opencode.ide.jetbrains.terminal.OpenCodeTerminalLinkFilter
 import ai.opencode.ide.jetbrains.terminal.OpenCodeTerminalVirtualFile
 import ai.opencode.ide.jetbrains.ui.OpenCodeConnectDialog
+import ai.opencode.ide.jetbrains.util.OpenCodeWindowLayout
 import ai.opencode.ide.jetbrains.util.PathUtil
 import ai.opencode.ide.jetbrains.util.PortFinder
 import ai.opencode.ide.jetbrains.util.ProcessAuthDetector
@@ -64,11 +65,11 @@ class OpenCodeService(private val project: Project) : Disposable {
         internal var DEBOUNCE_MS = 1500L
         private const val MAX_PENDING_DIFF_ENTRIES = 500
         private const val MAX_PENDING_DIFF_CHARS = 32L * 1024 * 1024
-        private const val COMPLETION_SETTLE_MS = 12000L
-        private const val COMPLETION_RECHECK_MS = 2000L
-        private const val MAX_COMPLETION_CHECKS = 1800
+        private const val COMPLETION_SETTLE_MS = 1000L
+        private const val COMPLETION_RECHECK_MS = 1000L
+        private const val MAX_COMPLETION_CHECKS = 3600
         private const val MIN_ANNOUNCE_INTERVAL_MS = 8000L
-        private const val COMPLETION_QUIET_MS = 20000L
+        private const val COMPLETION_QUIET_MS = 3000L
     }
 
     private var hostname: String = "127.0.0.1"
@@ -132,6 +133,9 @@ class OpenCodeService(private val project: Project) : Disposable {
     internal var invokeLater: (Runnable) -> Unit = { 
         ApplicationManager.getApplication().invokeLater(it) 
     }
+
+    /** Test hook invoked when completion is announced, before any UI notification is dispatched. */
+    internal var onCompletionAnnounced: ((String, TurnSnapshot?, Long?) -> Unit)? = null
 
     // ==================== Public API ====================
 
@@ -382,6 +386,7 @@ class OpenCodeService(private val project: Project) : Disposable {
     }
 
     private fun recordTurnMessageId(sessionId: String, messageId: String) {
+        lastActivityAt[sessionId] = System.currentTimeMillis()
         currentTurnMessageKeys[sessionId] = messageId
         if (turnMessageIds.containsKey(sessionId)) return
         turnMessageIds[sessionId] = messageId
@@ -605,7 +610,7 @@ class OpenCodeService(private val project: Project) : Disposable {
             }
             if (announcedCompletionKeys[sessionId] == key) return@schedule
             if (gatingMarkerLogged.compareAndSet(false, true)) {
-                logger.info("[OpenCode] Completion gating v17 active (finishReason + dumb + tree + abort)")
+                logger.info("[OpenCode] Completion gating v18 active (finishReason + dumb + tree + abort + tail-time)")
             }
             val tail = readSessionTail(sessionId)
             if (tail != null && tail.aborted) {
@@ -642,7 +647,7 @@ class OpenCodeService(private val project: Project) : Disposable {
                 return@schedule
             }
             announcedCompletionKeys[sessionId] = key
-            announceCompletion(sessionId, snapshot)
+            announceCompletion(sessionId, snapshot, tail?.completedAt)
         }, delayMs, TimeUnit.MILLISECONDS)
     }
 
@@ -749,7 +754,7 @@ class OpenCodeService(private val project: Project) : Disposable {
         completionEpoch.merge(sessionId, 1L, Long::plus)
     }
 
-    private fun announceCompletion(sessionId: String, snapshot: TurnSnapshot?) {
+    private fun announceCompletion(sessionId: String, snapshot: TurnSnapshot?, completedAt: Long?) {
         val now = System.currentTimeMillis()
         val previous = lastAnnouncementAt[sessionId] ?: 0L
         if (now - previous < MIN_ANNOUNCE_INTERVAL_MS) {
@@ -758,8 +763,16 @@ class OpenCodeService(private val project: Project) : Disposable {
         }
         lastAnnouncementAt[sessionId] = now
         val turnText = snapshot?.let { "Turn #${it.turnNumber} finished" } ?: "Session is now idle"
-        logger.info("[OpenCode] Completion announced for $sessionId: $turnText")
-        sendNotification("OpenCode Task Completed", "$turnText. Checking for changes...", replacePrevious = true)
+        val finishedAt = normalizeCompletionTime(completedAt, now)
+        val delayText = finishedAt?.let { " after ${now - it}ms" } ?: ""
+        logger.info("[OpenCode] Completion announced for $sessionId: $turnText (finishedAt=${finishedAt ?: "unknown"}$delayText)")
+        onCompletionAnnounced?.invoke(sessionId, snapshot, finishedAt)
+        sendNotification(
+            "OpenCode Task Completed",
+            "$turnText. Checking for changes...",
+            replacePrevious = true,
+            timestampMs = finishedAt ?: now
+        )
         try {
             java.awt.Toolkit.getDefaultToolkit().beep()
         } catch (e: Throwable) {
@@ -767,13 +780,25 @@ class OpenCodeService(private val project: Project) : Disposable {
         }
     }
 
+    /**
+     * The server records completion as epoch milliseconds, but tolerate second-based values
+     * from older/custom servers. Reject timestamps that cannot belong to this completion.
+     */
+    private fun normalizeCompletionTime(completedAt: Long?, now: Long): Long? {
+        if (completedAt == null || completedAt <= 0L) return null
+        val epochMs = if (completedAt < 100_000_000_000L) completedAt * 1000L else completedAt
+        return epochMs.takeIf { it in (now - 6 * 60 * 60 * 1000L)..(now + 60_000L) }
+    }
+
     private fun sendNotification(
         title: String,
         content: String,
         type: NotificationType = NotificationType.INFORMATION,
-        replacePrevious: Boolean = false
+        replacePrevious: Boolean = false,
+        timestampMs: Long = System.currentTimeMillis()
     ) {
-        val time = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
+        val time = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+            .format(java.time.Instant.ofEpochMilli(timestampMs).atZone(java.time.ZoneId.systemDefault()))
         val message = "[$time] $content"
         invokeLater {
             if (project.isDisposed) return@invokeLater
@@ -1044,6 +1069,7 @@ class OpenCodeService(private val project: Project) : Disposable {
                 val cmd = command ?: getOpenCodeBinary()
                 w.executeCommand(buildOpenCodeCommand(cmd, h, p, pwd, cont, effectiveLaunch)); pinTerminalTab(f)
             }
+            OpenCodeWindowLayout.maximizeEditor(project)
         }
     }
 
@@ -1209,8 +1235,7 @@ class OpenCodeService(private val project: Project) : Disposable {
             logger.debug("[OpenCode] CLI version detection failed: ${e.message}")
             ""
         }
-        val major = Regex("""v?(\d+)\.""").find(output)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        val protocol = if (major != null && major >= 2) ApiProtocol.V2 else ApiProtocol.V1
+        val protocol = ApiProtocol.fromCliVersion(output)
         logger.info("[OpenCode] CLI version output='$output' -> ${protocol.displayName}")
         cachedCliProtocol = protocol
         return protocol
@@ -1249,7 +1274,11 @@ class OpenCodeService(private val project: Project) : Disposable {
         else if (m == ConnectionMode.REMOTE) connectToExistingServer(h, p, ProcessAuthDetector.ServerAuth("opencode", pwd), false, false, null, proto)
         else createLocalTerminal(h, p, pwd, null, proto)
     }
-    private fun focusTerminalUI() { terminalVirtualFile?.let { FileEditorManager.getInstance(project).openFile(it, true) } ?: webVirtualFile?.let { FileEditorManager.getInstance(project).openFile(it, true) } }
+    private fun focusTerminalUI() {
+        val file = terminalVirtualFile ?: webVirtualFile ?: return
+        FileEditorManager.getInstance(project).openFile(file, true)
+        OpenCodeWindowLayout.maximizeEditor(project)
+    }
     private fun restoreUiForMode() { 
         when (lastMode) { 
             ConnectionMode.TERMINAL -> ensureTerminalUi()

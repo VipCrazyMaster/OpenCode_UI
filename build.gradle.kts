@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "ai.opencode"
-version = "1.1.18"
+version = "1.1.20"
 
 repositories {
     mavenCentral()
@@ -41,6 +41,14 @@ intellijPlatform {
         }
 
         changeNotes = """
+            <h2>1.1.20</h2>
+            <ul>
+                <li>New: opening the OpenCode window now maximizes the editor area by minimizing open tool windows (Project/file browser, Terminal, etc.), so OpenCode gets the full PyCharm window by default.</li>
+            </ul>
+            <h2>1.1.19</h2>
+            <ul>
+                <li>Fix: completion notifications are now timely and report the real completion time. The 20s quiet window is replaced by a 3s stability check backed by the newest assistant message's completion time and finish reason; the notification timestamp uses the server-side message completion time (time.completed) instead of the dispatch time. Part updates also refresh the quiet window.</li>
+            </ul>
             <h2>1.1.18</h2>
             <ul>
                 <li>New: OpenCode V2 support alongside V1. The plugin detects V1/V2 from the server's actual responses and adapts sessions, status, SSE events, message tails, turn diffs (V2 full-file unified patches), authentication (OPENCODE_PASSWORD), local terminal launch (serve + TUI attach), web auth token, and remote connections.</li>

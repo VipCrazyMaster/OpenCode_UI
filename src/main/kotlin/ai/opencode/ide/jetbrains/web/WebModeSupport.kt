@@ -8,6 +8,7 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.ui.jcef.JBCefApp
 
 import ai.opencode.ide.jetbrains.api.ApiProtocol
+import ai.opencode.ide.jetbrains.util.OpenCodeWindowLayout
 import ai.opencode.ide.jetbrains.util.PathUtil
 
 import java.net.URLEncoder
@@ -85,6 +86,7 @@ object WebModeSupport {
                 Messages.showErrorDialog(project, "Failed to open Web Interface tab. No editor provider found.", "Error")
             }
             pinTab(project, virtualFile)
+            OpenCodeWindowLayout.maximizeEditor(project)
         }
         
         return virtualFile
